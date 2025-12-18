@@ -2,287 +2,272 @@ import argparse
 import os
 import torch
 import torch.nn as nn
-import pickle
-from data_load import get_ori_data, scale_data
-from helpers import index_splitter
-from torch.utils.data import DataLoader, TensorDataset
 import torch.optim as optim
-from models.EncoderDecoder import create_encoder_decoder_model
-from trainer import StepByStep
+import pickle
 import pandas as pd
+import shutil
+import matplotlib.pyplot as plt
+from torch.utils.data import DataLoader, TensorDataset
+
+# Imports locales
+from data_load import get_ori_data
+from trainer import StepByStep
+from models.EncoderDecoder import create_encoder_decoder_model
 from models.TCN import TemporalConvNet
 from models.Transformer import Transformer
 
-def initialize_checkpoint(checkpoints_directory_name, epochs, model, optimizer):
-    last_checkpoint_path = \
-        sorted(os.listdir(checkpoints_directory_name),
-               key=lambda fileName: int(fileName.split('.')[0].split('_')[1]),
-               reverse=True)[0]
-    checkpoint = torch.load(f'{checkpoints_directory_name}{last_checkpoint_path}')
-    checkpoint_epoch = checkpoint['epoch']
-    assert epochs > checkpoint_epoch, f'There is already an experiment with the same parameterisation and trained up to {checkpoint_epoch} epochs, skipping as it is a waste of time.'
-    print(
-        f'A previous experiment with the same parameterisation found and trained up to {checkpoint_epoch} epochs. Resuming the training for the remaining {epochs - checkpoint_epoch} epochs.')
-    model.load_state_dict(checkpoint['model_state_dict'])
-    optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-    initial_epoch = checkpoint_epoch
-    initial_losses = checkpoint['loss']
-    initial_val_losses = checkpoint['val_loss']
-    return initial_epoch, initial_losses, initial_val_losses
 
-def recover_checkpoint_data(experiment_root_directory_name):
-    with open(f'{experiment_root_directory_name}/scaler.pickle', "rb") as fb:
-        scaler = pickle.load(fb)
-    with open(f'{experiment_root_directory_name}/x_train_tensor.pickle', "rb") as fb:
-        x_train_tensor = pickle.load(fb)
-    with open(f'{experiment_root_directory_name}/y_train_tensor.pickle', "rb") as fb:
-        y_train_tensor = pickle.load(fb)
-    with open(f'{experiment_root_directory_name}/x_val_tensor.pickle', "rb") as fb:
-        x_val_tensor = pickle.load(fb)
-    with open(f'{experiment_root_directory_name}/y_val_tensor.pickle', "rb") as fb:
-        y_val_tensor = pickle.load(fb)
-    scaled_x_train, scaler, _ = scale_data(x_train_tensor, scaler=scaler)
-    scaled_y_train, _, _ = scale_data(y_train_tensor, scaler=scaler)
-    scaled_x_val, _, _ = scale_data(x_val_tensor, scaler=scaler)
-    scaled_y_val, _, _ = scale_data(y_val_tensor, scaler=scaler)
-    scaled_x_train_tensor = torch.as_tensor(scaled_x_train)
-    scaled_y_train_tensor = torch.as_tensor(scaled_y_train)
-    scaled_x_val_tensor = torch.as_tensor(scaled_x_val)
-    scaled_y_val_tensor = torch.as_tensor(scaled_y_val)
-    return scaled_x_train_tensor, scaled_y_train_tensor, scaled_x_val_tensor, scaled_y_val_tensor
+# ==============================================================================
+# 1. GESTIÓN DE RUTAS Y NOMBRES DE EXPERIMENTOS
+# ==============================================================================
+def get_experiment_paths(args):
+    """Genera el nombre único del experimento y sus rutas."""
+    # Parámetros comunes
+    base_params = (f"layers-{args.num_layers}_hidden-{args.hidden_dim}_"
+                   f"dropout-{args.dropout}_lr-{args.lr}_batch-{args.batch_size}_"
+                   f"in-{args.input_window}_out-{args.forecast_horizon}_"
+                   f"scale-{args.scaling_method}")
+
+    # Prefijo específico del modelo
+    if args.encoder_decoder_model == "EncoderDecoder":
+        model_specific = f"{args.rnn_module}_norm-{args.normalization}_attn-{args.narrow_attn_heads}"
+    elif args.encoder_decoder_model == 'TCN':
+        model_specific = f"channels-{args.num_channels}_kernel-{args.kernel_size}"
+    elif args.encoder_decoder_model == "Transformer":
+        model_specific = f"attn-{args.narrow_attn_heads}"
+    else:
+        model_specific = ""
+
+    exp_name = f"model-{args.encoder_decoder_model}_{model_specific}_{base_params}"
+
+    root_dir = os.path.join(args.experiment_save_dir, exp_name)
+    checkpoints_dir = os.path.join(root_dir, 'checkpoints')
+
+    return root_dir, checkpoints_dir, exp_name
 
 
-def recover_ori_data(experiment_root_directory_name, ori_data_filename, seq_len, input_output_ratio, scaling_method, trace):
-    x, y = get_ori_data(sequence_length=seq_len, stride=1, shuffle=True, seed=13,
-                        ori_data_filename=ori_data_filename, input_output_ratio=input_output_ratio, trace=trace)
-    train_idx, val_idx = index_splitter(len(x), [75, 25])
-    x_tensor = torch.cat((torch.as_tensor(x), torch.as_tensor(y)), 1)  # full size training
-    y_tensor = torch.as_tensor(y)
-    x_train_tensor = x_tensor[train_idx]
-    x_val_tensor = x_tensor[val_idx]
-    y_train_tensor = y_tensor[train_idx]
-    y_val_tensor = y_tensor[val_idx]
-    scaled_x_train, scaler, _ = scale_data(x_train_tensor, scaling_method=scaling_method)
-    scaled_y_train, _, _ = scale_data(y_train_tensor, scaler=scaler)
-    scaled_x_val, _, _ = scale_data(x_val_tensor, scaler=scaler)
-    scaled_y_val, _, _ = scale_data(y_val_tensor, scaler=scaler)
-    scaled_x_train_tensor = torch.as_tensor(scaled_x_train)
-    scaled_y_train_tensor = torch.as_tensor(scaled_y_train)
-    scaled_x_val_tensor = torch.as_tensor(scaled_x_val)
-    scaled_y_val_tensor = torch.as_tensor(scaled_y_val)
-    with open(f"{experiment_root_directory_name}/scaler.pickle", "wb") as fb:
-        pickle.dump(scaler, fb)
-    with open(f"{experiment_root_directory_name}/x_train_tensor.pickle", "wb") as fb:
-        pickle.dump(x_train_tensor, fb)
-    with open(f"{experiment_root_directory_name}/y_train_tensor.pickle", "wb") as fb:
-        pickle.dump(y_train_tensor, fb)
-    with open(f"{experiment_root_directory_name}/x_val_tensor.pickle", "wb") as fb:
-        pickle.dump(x_val_tensor, fb)
-    with open(f"{experiment_root_directory_name}/y_val_tensor.pickle", "wb") as fb:
-        pickle.dump(y_val_tensor, fb)
-    return scaled_x_train_tensor, scaled_y_train_tensor, scaled_x_val_tensor, scaled_y_val_tensor
+# ==============================================================================
+# 2. GESTIÓN DE DATOS (CACHÉ VS NUEVO)
+# ==============================================================================
+def load_cached_data(root_dir, force_reload=False):
+    """Intenta cargar tensores previamente procesados."""
+    if force_reload:
+        print("--> [INFO] Forzando regeneración de datos (ignorando caché).")
+        return None
+
+    try:
+        with open(f'{root_dir}/scaler.pickle', "rb") as f:
+            scaler = pickle.load(f)
+        with open(f'{root_dir}/x_train.pkl', "rb") as f:
+            x_train = pickle.load(f)
+        with open(f'{root_dir}/y_train.pkl', "rb") as f:
+            y_train = pickle.load(f)
+        with open(f'{root_dir}/x_val.pkl', "rb") as f:
+            x_val = pickle.load(f)
+        with open(f'{root_dir}/y_val.pkl', "rb") as f:
+            y_val = pickle.load(f)
+        print("--> [INFO] Datos cargados desde caché (Pickles existentes).")
+        return x_train, y_train, x_val, y_val, scaler
+    except FileNotFoundError:
+        print("--> [INFO] No se encontró caché. Se generarán datos nuevos.")
+        return None
 
 
+def generate_and_cache_data(args, root_dir):
+    # AÑADIDO args.use_log
+    X_train, Y_train, X_val, Y_val, n_features, scaler = get_ori_data(
+        input_window=args.input_window,
+        forecast_horizon=args.forecast_horizon,
+        stride=1,
+        shuffle_train=True,
+        seed=42,
+        ori_data_filename=args.input_dataset,
+        val_ratio=0.2,
+        scaling_method=args.scaling_method,
+        use_log=args.use_log  # <--- PASAMOS EL ARGUMENTO
+    )
+
+    # Convertir a Tensores
+    x_train = torch.as_tensor(X_train).float()
+    y_train = torch.as_tensor(Y_train).float()
+    x_val = torch.as_tensor(X_val).float()
+    y_val = torch.as_tensor(Y_val).float()
+
+    # Guardar caché
+    os.makedirs(root_dir, exist_ok=True)
+    with open(f"{root_dir}/scaler.pickle", "wb") as f:
+        pickle.dump(scaler, f)
+    with open(f"{root_dir}/x_train.pkl", "wb") as f:
+        pickle.dump(x_train, f)
+    with open(f"{root_dir}/y_train.pkl", "wb") as f:
+        pickle.dump(y_train, f)
+    with open(f"{root_dir}/x_val.pkl", "wb") as f:
+        pickle.dump(x_val, f)
+    with open(f"{root_dir}/y_val.pkl", "wb") as f:
+        pickle.dump(y_val, f)
+
+    print(f"--> Datos guardados en caché: {root_dir}")
+    return x_train, y_train, x_val, y_val, scaler
+
+
+# ==============================================================================
+# 3. CONSTRUCCIÓN DEL MODELO
+# ==============================================================================
+def build_model(args, n_features, device):
+    """Instancia el modelo seleccionado."""
+    model = None
+    if args.encoder_decoder_model == "EncoderDecoder":
+        print(f"--> [INFO] Inicializando Encoder-Decoder ({args.rnn_module})...")
+        model = create_encoder_decoder_model(
+            n_features=n_features,
+            hidden_dim=args.hidden_dim,
+            num_layers=args.num_layers,
+            rnn_module=args.rnn_module,        # GRU, LSTM, etc.
+            input_len=args.input_window,       # 90 días
+            output_len=args.forecast_horizon,  # 30 días
+            dropout=args.dropout,
+            teacher_forcing_ratio=args.teacher_forcing,
+            normalization=args.normalization,
+            narrow_attn_heads=args.narrow_attn_heads,
+            device=device
+        )
+    elif args.encoder_decoder_model == 'TCN':
+        model = TemporalConvNet(
+            num_inputs=n_features,
+            num_channels=[args.num_channels] * args.num_layers,
+            kernel_size=args.kernel_size,
+            dropout=args.dropout
+        )
+    elif args.encoder_decoder_model == "Transformer":
+        model = Transformer(
+            n_features=n_features,
+            hidden_dim=args.hidden_dim,
+            seq_len=args.input_window,
+            output_len=args.forecast_horizon,
+            narrow_attn_heads=args.narrow_attn_heads,
+            num_layers=args.num_layers,
+            dropout=args.dropout
+        )
+
+    return model
+
+
+# ==============================================================================
+# MAIN
+# ==============================================================================
 def main(args):
-    args.device = 'cuda' if torch.cuda.is_available() and args.device == 'cuda' else 'cpu'
-    if args.device == "cuda":
-        torch.cuda.empty_cache()
-    print(args)
-    ori_data_filename = args.ori_data_filename
-    seq_len = args.seq_len * 2
-    batch_size = args.batch_size
-    num_layers = args.num_layers
-    hidden_dim = args.hidden_dim
-    teacher_forcing = args.teacher_forcing
-    lr = args.lr
-    epochs = args.epochs
-    trace = args.trace
-    dropout = args.dropout
-    if args.rnn_module == "RNN":
-        rnn_layer_module = nn.RNN
-    elif args.rnn_module == "GRU":
-        rnn_layer_module = nn.GRU
+    device = args.device
+    print(f"Usando dispositivo: {device}")
+
+    # 1. Preparar directorios
+    root_dir, checkpoints_dir, exp_name = get_experiment_paths(args)
+    print(f"Experimento: {exp_name}")
+
+    # 2. Cargar o Generar Datos
+    data = load_cached_data(root_dir, force_reload=args.force_data)
+
+    if data is None:
+        x_train, y_train, x_val, y_val, scaler = generate_and_cache_data(args, root_dir)
     else:
-        rnn_layer_module = nn.LSTM
-    input_output_ratio = args.input_output_ratio
-    scaling_method = args.scaling_method
-    encoder_decoder_model = args.encoder_decoder_model
-    normalization = args.normalization
-    narrow_attn_heads = args.narrow_attn_heads
+        x_train, y_train, x_val, y_val, scaler = data
 
-    params = vars(args)
+    # Pasar a dispositivo
+    x_train, y_train = x_train.to(device), y_train.to(device)
+    x_val, y_val = x_val.to(device), y_val.to(device)
 
-    if encoder_decoder_model == "EncoderDecoder":
-        experiment_root_directory_name = f'{args.experiment_save_dir}/model-{encoder_decoder_model}_{args.rnn_module}_{trace}_layers-{num_layers}_hidden-{hidden_dim}_dropout-{dropout}_norm-{normalization}_attn-{narrow_attn_heads}_lr-{lr}_batch-{batch_size}_seq-{seq_len}_scale-{scaling_method}/'
-        tensorboard_model = f'model-{encoder_decoder_model}_{args.rnn_module}_{trace}_layers-{num_layers}_hidden-{hidden_dim}_dropout-{dropout}_norm-{normalization}_lr-{lr}_batch-{batch_size}_attn-{narrow_attn_heads}_seq-{seq_len}_scale-{scaling_method}'
-    elif encoder_decoder_model == 'TCN':
-        experiment_root_directory_name = f'{args.experiment_save_dir}/model-{encoder_decoder_model}_{trace}_layers-{num_layers}_channels-{args.num_channels}_kernel-{args.kernel_size}_dropout-{dropout}_lr-{lr}_batch-{batch_size}_seq-{seq_len}_scale-{scaling_method}/'
-        tensorboard_model = f'model-{encoder_decoder_model}_layers-{num_layers}_channels-{args.num_channels}_kernel-{args.kernel_size}_dropout-{dropout}_lr-{lr}_batch-{batch_size}_seq-{seq_len}_scale-{scaling_method}'
-    elif encoder_decoder_model == "Transformer":
-        experiment_root_directory_name = f'{args.experiment_save_dir}/model-{encoder_decoder_model}_{trace}_layers-{num_layers}_hidden-{hidden_dim}_dropout-{dropout}_attn-{narrow_attn_heads}_lr-{lr}_batch-{batch_size}_seq-{seq_len}_scale-{scaling_method}/'
-        tensorboard_model = f'model-{encoder_decoder_model}_{trace}_layers-{num_layers}_hidden-{hidden_dim}_dropout-{dropout}_attn-{narrow_attn_heads}_lr-{lr}_batch-{batch_size}_seq-{seq_len}_scale-{scaling_method}'
-    checkpoints_directory_name = f'{experiment_root_directory_name}checkpoints/'
-    checkpoint_available = os.path.exists(checkpoints_directory_name) and len(
-        os.listdir(checkpoints_directory_name)) > 0
-    data_available = os.path.exists(f'{experiment_root_directory_name}/scaler.pickle') and os.path.exists(
-        f'{experiment_root_directory_name}/x_train_tensor.pickle') and os.path.exists(
-        f'{experiment_root_directory_name}/y_train_tensor.pickle') and os.path.exists(
-        f'{experiment_root_directory_name}/x_val_tensor.pickle') and os.path.exists(
-        f'{experiment_root_directory_name}/y_val_tensor.pickle')
-    if checkpoint_available and data_available:
-        scaled_x_train_tensor, scaled_y_train_tensor, scaled_x_val_tensor, scaled_y_val_tensor = recover_checkpoint_data(
-            experiment_root_directory_name=experiment_root_directory_name)
-    else:
-        os.makedirs(experiment_root_directory_name, exist_ok=True)
-        parameters_text_file = open(experiment_root_directory_name + "parameters.txt", "w")
-        parameters_text_file.write(repr(args))
-        scaled_x_train_tensor, scaled_y_train_tensor, scaled_x_val_tensor, scaled_y_val_tensor = recover_ori_data(
-            experiment_root_directory_name=experiment_root_directory_name, ori_data_filename=ori_data_filename,
-            seq_len=seq_len, input_output_ratio=input_output_ratio, scaling_method=scaling_method, trace=trace)
+    # 3. Preparar Modelo y Entrenamiento
+    model = build_model(args, n_features=x_train.shape[2], device=device)
+    model.to(device)
 
-    train_data = TensorDataset(scaled_x_train_tensor.float(), scaled_y_train_tensor.float())
-    train_loader = DataLoader(train_data, batch_size=batch_size, shuffle=True)
+    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+    loss_fn = nn.L1Loss()
 
-    test_data = TensorDataset(scaled_x_val_tensor.float(), scaled_y_val_tensor.float())
-    test_loader = DataLoader(test_data, batch_size=batch_size, shuffle=True)
+    # Scheduler opcional
+    scheduler = optim.lr_scheduler.ReduceLROnPlateau(optimizer, 'min', patience=5, factor=0.5)
 
-    torch.manual_seed(43)
-    torch.manual_seed(43)
+    # Instanciar Trainer (CORREGIDO)
+    # ------------------------------------------------------------------
+    trainer = StepByStep(
+        model,
+        loss_fn,
+        optimizer,
+        save_checkpoints=True,
+        checkpoints_directory=checkpoints_dir + "/",
+        checkpoint_context=vars(args),
+        device=device
+    )
+    # Asignamos el scheduler manualmente porque el __init__ no lo acepta
+    trainer.scheduler = scheduler
+    # ------------------------------------------------------------------
 
-    n_features = scaled_x_train_tensor.shape[2]  # Batch first
+    # DataLoaders
+    train_data = TensorDataset(x_train, y_train)
+    val_data = TensorDataset(x_val, y_val)
 
-    if encoder_decoder_model == "EncoderDecoder":
-        model = create_encoder_decoder_model(n_features=n_features, hidden_dim=hidden_dim,
-                                             rnn_layer_module=rnn_layer_module, rnn_layers=num_layers, seq_len=args.seq_len,
-                                             teacher_forcing=teacher_forcing, dropout=dropout, normalization=normalization, narrow_attn_heads=narrow_attn_heads)
-    elif encoder_decoder_model == "TCN":
-        num_channels = [args.num_channels for _ in range(args.num_layers-1)]
-        num_channels.append (n_features)
-        model = TemporalConvNet(num_inputs=n_features, num_channels=num_channels, kernel_size=args.kernel_size, seq_len=args.seq_len, dropout=dropout)
-    elif encoder_decoder_model == "Transformer":
-        model = Transformer(n_features=n_features, hidden_dim=hidden_dim, seq_len=args.seq_len, narrow_attn_heads=narrow_attn_heads, num_layers=num_layers, dropout=dropout)
-    model.to(args.device)
-    loss = nn.MSELoss()
-    optimizer = optim.Adam(model.parameters(), lr=lr)
+    train_loader = DataLoader(train_data, batch_size=args.batch_size, shuffle=True)
+    val_loader = DataLoader(val_data, batch_size=args.batch_size, shuffle=False)
 
-    initial_epoch = 0
-    initial_losses = []
-    initial_val_losses = []
+    trainer.set_loaders(train_loader, val_loader)
 
-    # Check if there is a folder with that parameterisation. If so, check if there is a checkpoints folder, and, if so, load the last checkpoint and check that the number of epochs requested is greater than the checkpoint epoch
-    checkpoint_available = os.path.exists(checkpoints_directory_name) and len(
-        os.listdir(checkpoints_directory_name)) > 0
-    if checkpoint_available == True:
-        # format: epoch_X
-        initial_epoch, initial_losses, initial_val_losses = initialize_checkpoint(checkpoints_directory_name=checkpoints_directory_name, epochs=epochs, model=model, optimizer=optimizer)
+    print("Iniciando entrenamiento...")
+    trainer.train(args.epochs)
+    guardar_losses(trainer, root_dir)
 
-    trainer = StepByStep(model, loss, optimizer, save_checkpoints=True,
-                                  checkpoints_directory=checkpoints_directory_name,
-                                  checkpoint_context=params, initial_epoch=initial_epoch, initial_losses=initial_losses,
-                                  intial_val_losses=initial_val_losses, device=args.device)
-    trainer.set_loaders(train_loader, test_loader)
-    trainer.set_tensorboard(tensorboard_model, folder=f'{args.experiment_save_dir}/tensorboards')
-    trainer.train(epochs)
 
-    losses = pd.DataFrame({'train_loss': trainer.losses, 'val_loss': trainer.val_losses})
-    losses.to_csv(experiment_root_directory_name + "losses.csv")
+def guardar_losses(trainer, root_dir):
+    df_losses = pd.DataFrame({
+        'epoch': range(1, len(trainer.losses) + 1),
+        'train_loss': trainer.losses,
+        'val_loss': trainer.val_losses
+    })
+    csv_path = os.path.join(root_dir, 'losses.csv')
+    df_losses.to_csv(csv_path, index=False)
+    print(f"--> [INFO] Historial de pérdidas guardado en: {csv_path}")
+
+    # B) Guardar Gráfica
+    plt.figure(figsize=(10, 6))
+    plt.plot(trainer.losses, label='Train Loss', color='blue')
+    plt.plot(trainer.val_losses, label='Val Loss', color='orange')
+    plt.xlabel('Epochs')
+    plt.ylabel('Loss')
+    plt.title('Curva de Entrenamiento')
+    plt.legend()
+    plt.grid(True, alpha=0.3)
+
+    plot_path = os.path.join(root_dir, 'loss_curve.png')
+    plt.savefig(plot_path)
+    print(f"--> [INFO] Gráfico de pérdidas guardado en: {plot_path}")
+
+    print("Entrenamiento finalizado correctamente.")
 
 
 if __name__ == '__main__':
-    # Inputs for the main function
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        '--ori_data_filename',
-        default=None,
-        type=str)
-    parser.add_argument(
-        '--trace',
-        choices=['azure_v2', 'google2019', 'alibaba2018'],
-        default='azure_v2',
-        type=str)
-    parser.add_argument(
-        '--epochs',
-        default=1,
-        type=int)
-    parser.add_argument(
-        '--seq_len',
-        default=10,
-        type=int)
-    parser.add_argument(
-        '--batch_size',
-        default=8,
-        type=int)
-    parser.add_argument(
-        '--hidden_dim',
-        default=2,
-        type=int)
-    parser.add_argument(
-        '--dropout',
-        default=0,
-        type=float)
-    parser.add_argument(
-        '--teacher_forcing',
-        default=0,
-        type=float)
-    parser.add_argument(
-        '--wide_attn_heads',
-        default=1,
-        type=int)
-    parser.add_argument(
-        '--lr',
-        default=0.001,
-        type=float)
-    parser.add_argument(
-        '--ff_units',
-        default=2,
-        type=int)
-    parser.add_argument(
-        '--rnn_module',
-        choices=['RNN', 'GRU', 'LSTM'],
-        default='GRU',
-        type=str)
-    parser.add_argument(
-        '--num_layers',
-        default=1,
-        type=int)
-    parser.add_argument(
-        '--input_output_ratio',
-        default=0.5,
-        type=float)
-    parser.add_argument(
-        '--scaling_method',
-        default='standard',
-        type=str)
-    parser.add_argument(
-        '--encoder_decoder_model',
-        choices=['EncoderDecoder', 'TCN', 'Transformer'],
-        default='EncoderDecoder',
-        type=str)
-    parser.add_argument(
-        '--device',
-        choices=['cuda', 'cpu'],
-        default='cpu',
-        type=str)
-    parser.add_argument(
-        '--normalization',
-        choices=['BatchNormalization', 'LayerNormalization'],
-        default=None,
-        type=str)
-    parser.add_argument(
-        '--narrow_attn_heads',
-        default=0,
-        type=int)
-    parser.add_argument(
-        '--kernel_size',
-        default=7,
-        type=int)
-    parser.add_argument(
-        '--num_channels',
-        default=25,
-        type=int)
-    parser.add_argument(
-        '--experiment_save_dir',
-        default='./experiments',
-        type=str)
+    # Datos
+    parser.add_argument('--input_dataset', default='dataset_ia_ready.xlsx', type=str)
+    parser.add_argument('--input_window', default=90, type=int)
+    parser.add_argument('--forecast_horizon', default=30, type=int)
+    parser.add_argument('--scaling_method', default='minmax', type=str) # Recomendado minmax para log
+    parser.add_argument('--force_data', action='store_true')
+    parser.add_argument('--use_log', action='store_true', help='Usar logaritmo en preprocesado')
+    # Modelo
+    parser.add_argument('--encoder_decoder_model', choices=['EncoderDecoder', 'TCN', 'Transformer'], default='EncoderDecoder')
+    parser.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu', type=str)
+    parser.add_argument('--epochs', default=150, type=int)
+    parser.add_argument('--batch_size', default=16, type=int)
+    parser.add_argument('--lr', default=0.001, type=float)
+    parser.add_argument('--dropout', default=0.0, type=float)
+    parser.add_argument('--hidden_dim', default=64, type=int)
+    parser.add_argument('--num_layers', default=1, type=int)
+    parser.add_argument('--experiment_save_dir', default='./experiments', type=str)
+
+    # Específicos
+    parser.add_argument('--rnn_module', choices=['RNN', 'GRU', 'LSTM'], default='GRU')
+    parser.add_argument('--teacher_forcing', default=0, type=float) # 0 para forzar al modelo a ser autónomo
+    parser.add_argument('--normalization', default=None, type=str)
+    parser.add_argument('--kernel_size', default=7, type=int)
+    parser.add_argument('--num_channels', default=25, type=int)
+    parser.add_argument('--narrow_attn_heads', default=0, type=int)
+
     args = parser.parse_args()
     main(args)

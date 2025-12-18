@@ -98,54 +98,38 @@ class StepByStep(object):
         self.writer = SummaryWriter(f'{folder}/{name}_{suffix}')
 
     def _make_train_step_fn(self):
-        # This method does not need ARGS... it can refer to
-        # the attributes: self.model, self.loss_fn and self.optimizer
-        
-        # Builds function that performs a step in the train loop
         def perform_train_step_fn(x, y):
-            # Sets model to TRAIN mode
             self.model.train()
 
-            # Step 1 - Computes our model's predicted output - forward pass
+            # 1. Forward pass
             yhat = self.model(x)
-            # Step 2 - Computes the loss
+
+            # 2. Compute Loss (LIMPIO: Solo usa lo que viene de main.py)
             loss = self.loss_fn(yhat, y)
-            G_loss_V1 = torch.mean(torch.abs(torch.sqrt(yhat.var(dim=0, unbiased=False) + 1e-6) - torch.sqrt(y.var(dim=0, unbiased=False) + 1e-6)))
-            G_loss_V2 = torch.mean(torch.abs((yhat.mean(dim=0)) - (y.mean(dim=0))))
-            G_loss_V = G_loss_V1 + G_loss_V2
-            loss = loss + G_loss_V
-            # Step 3 - Computes gradients
+
+            # 3. Gradients & Update
             loss.backward()
 
             if callable(self.clipping):
                 self.clipping()
 
-            # Step 4 - Updates parameters using gradients and the learning rate
             self.optimizer.step()
             self.optimizer.zero_grad()
 
-            # Returns the loss
             return loss.item()
 
-        # Returns the function that will be called inside the train loop
         return perform_train_step_fn
-    
+
     def _make_val_step_fn(self):
-        # Builds function that performs a step in the validation loop
         def perform_val_step_fn(x, y):
-            # Sets model to EVAL mode
             self.model.eval()
 
-            # Step 1 - Computes our model's predicted output - forward pass
+            # 1. Forward pass
             yhat = self.model(x)
-            # Step 2 - Computes the loss
+
+            # 2. Compute Loss (LIMPIO: Solo usa lo que viene de main.py)
             loss = self.loss_fn(yhat, y)
-            G_loss_V1 = torch.mean(torch.abs(
-                torch.sqrt(yhat.var(dim=0, unbiased=False) + 1e-6) - torch.sqrt(y.var(dim=0, unbiased=False) + 1e-6)))
-            G_loss_V2 = torch.mean(torch.abs((yhat.mean(dim=0)) - (y.mean(dim=0))))
-            G_loss_V = G_loss_V1 + G_loss_V2
-            loss = loss + G_loss_V
-            # There is no need to compute Steps 3 and 4, since we don't update parameters during evaluation
+
             return loss.item()
 
         return perform_val_step_fn
